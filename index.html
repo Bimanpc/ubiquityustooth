@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AI LLM Bluetooth Manager</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, Segoe UI, Roboto, Arial; margin: 0; padding: 16px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    h1 { font-size: 1.25rem; margin: 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 16px; }
+    section { border: 1px solid #8883; border-radius: 10px; padding: 12px; backdrop-filter: blur(2px); }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    label { font-weight: 600; }
+    select, input, button, textarea { padding: 8px; border-radius: 8px; border: 1px solid #8885; }
+    button { cursor: pointer; }
+    textarea { width: 100%; min-height: 90px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    ul { margin: 8px 0; padding-left: 18px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .log { white-space: pre-wrap; font-family: ui-monospace, Menlo, Consolas, monospace; background: #0001; padding: 8px; border-radius: 8px; min-height: 80px; }
+    .small { font-size: 0.9em; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AI LLM Bluetooth Manager</h1>
+    <div class="row">
+      <button id="scanBtn">Scan & select device</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section>
+      <h2>Device</h2>
+      <div class="row">
+        <label for="deviceSelect">Paired / discovered:</label>
+        <select id="deviceSelect"></select>
+        <button id="connectBtn" disabled>Connect</button>
+      </div>
+      <p class="small">Tip: Web Bluetooth requires HTTPS and a user gesture. Not all devices/services are exposed to browsers.</p>
+      <div><strong>Status:</strong> <span id="status" class="mono">Idle</span></div>
+    </section>
+
+    <section>
+      <h2>Services & characteristics</h2>
+      <div class="row">
+        <label for="serviceUuid">Service UUID:</label>
+        <input id="serviceUuid" placeholder="e.g. battery_service or 0000180F-0000-1000-8000-00805f9b34fb" />
+        <button id="getServiceBtn" disabled>Get service</button>
+      </div>
+      <div class="row">
+        <label for="charUuid">Characteristic UUID:</label>
+        <input id="charUuid" placeholder="e.g. battery_level or full UUID" />
+        <button id="getCharBtn" disabled>Get characteristic</button>
+      </div>
+      <div class="row">
+        <button id="readBtn" disabled>Read</button>
+        <button id="writeBtn" disabled>Write</button>
+        <button id="notifyBtn" disabled>Subscribe notifications</button>
+        <button id="stopNotifyBtn" disabled>Stop notifications</button>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label for="writeHex">Write data (hex):</label>
+        <input id="writeHex" class="mono" placeholder="e.g. 01 0A FF" />
+      </div>
+      <div style="margin-top:8px;">
+        <strong>Value:</strong>
+        <div id="valueOut" class="log"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>AI assistant</h2>
+      <p class="small">Describe what you want (e.g., “read battery level”, “enable notifications on heart rate”). The assistant suggests UUIDs and steps, or generates write payloads.</p>
+      <textarea id="aiPrompt" placeholder="Ask for a Bluetooth action, service, UUID, or payload..."></textarea>
+      <div class="row">
+        <button id="aiSuggestBtn">Ask AI</button>
+        <label for="aiEndpoint" title="POST JSON: { prompt, deviceInfo }">LLM endpoint:</label>
+        <input id="aiEndpoint" placeholder="https://your-llm-endpoint/v1/generate" />
+        <label for="aiKey">Auth token:</label>
+        <input id="aiKey" placeholder="Bearer xxxxxx" />
+      </div>
+      <div style="margin-top:8px;">
+        <strong>AI response:</strong>
+        <div id="aiOut" class="log"></div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="applyAiBtn" disabled>Apply suggested action</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Log</h2>
+      <div id="log" class="log"></div>
+      <div class="row" style="margin-top:8px;">
+        <button id="clearLogBtn">Clear log</button>
+        <button id="exportLogBtn">Export log</button>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    // State
+    let device = null;
+    let server = null;
+    let service = null;
+    let characteristic = null;
+    let notifyListener = null;
+    const devicesCache = new Map(); // id -> BluetoothDevice
+
+    const statusEl = document.getElementById('status');
+    const deviceSelect = document.getElementById('deviceSelect');
+    const scanBtn = document.getElementById('scanBtn');
+    const connectBtn = document.getElementById('connectBtn');
+    const disconnectBtn = document.getElementById('disconnectBtn');
+
+    const serviceUuidEl = document.getElementById('serviceUuid');
+    const charUuidEl = document.getElementById('charUuid');
+    const getServiceBtn = document.getElementById('getServiceBtn');
+    const getCharBtn = document.getElementById('getCharBtn');
+    const readBtn = document.getElementById('readBtn');
+    const writeBtn = document.getElementById('writeBtn');
+    const writeHexEl = document.getElementById('writeHex');
+    const notifyBtn = document.getElementById('notifyBtn');
+    const stopNotifyBtn = document.getElementById('stopNotifyBtn');
+    const valueOut = document.getElementById('valueOut');
+
+    const aiPrompt = document.getElementById('aiPrompt');
+    const aiSuggestBtn = document.getElementById('aiSuggestBtn');
+    const aiOut = document.getElementById('aiOut');
+    const aiEndpoint = document.getElementById('aiEndpoint');
+    const aiKey = document.getElementById('aiKey');
+    const applyAiBtn = document.getElementById('applyAiBtn');
+
+    const logEl = document.getElementById('log');
+    const clearLogBtn = document.getElementById('clearLogBtn');
+    const exportLogBtn = document.getElementById('exportLogBtn');
+
+    function log(...args) {
+      const line = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
+      logEl.textContent += line + '\n';
+      logEl.scrollTop = logEl.scrollHeight;
+      console.debug('[LOG]', ...args);
+    }
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function enable(el, on = true) { el.disabled = !on; }
+    function hexToBytes(hex) {
+      const clean = hex.replace(/[^0-9a-fA-F]/g, '');
+      if (clean.length % 2 !== 0) throw new Error('Hex length must be even');
+      const arr = new Uint8Array(clean.length / 2);
+      for (let i = 0; i < clean.length; i += 2) {
+        arr[i / 2] = parseInt(clean.substr(i, 2), 16);
+      }
+      return arr;
+    }
+    function bytesToHex(buf) {
+      return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join(' ');
+    }
+
+    async function discoverDevice() {
+      try {
+        setStatus('Requesting device...');
+        const dev = await navigator.bluetooth.requestDevice({
+          // You can tailor filters to known services
+          acceptAllDevices: true,
+          optionalServices: ['battery_service', 'device_information'] // add UUIDs your flow needs
+        });
+        devicesCache.set(dev.id, dev);
+        // add to select
+        const option = document.createElement('option');
+        option.value = dev.id;
+        option.textContent = `${dev.name || 'Unnamed'} (${dev.id})`;
+        deviceSelect.appendChild(option);
+        deviceSelect.value = dev.id;
+        enable(connectBtn, true);
+        log('Discovered device:', dev.name || 'Unnamed', dev.id);
+        setStatus('Device discovered');
+      } catch (err) {
+        log('Discover error:', err.message || err);
+        setStatus('Idle');
+      }
+    }
+
+    async function connectSelected() {
+      try {
+        const id = deviceSelect.value;
+        if (!id) { alert('Select a device first'); return; }
+        device = devicesCache.get(id);
+        if (!device) { alert('Device not in cache'); return; }
+
+        setStatus('Connecting...');
+        server = await device.gatt.connect();
+        device.addEventListener('gattserverdisconnected', onDisconnected);
+        enable(disconnectBtn, true);
+        enable(getServiceBtn, true);
+        enable(getCharBtn, false);
+        enable(readBtn, false);
+        enable(writeBtn, false);
+        enable(notifyBtn, false);
+        enable(stopNotifyBtn, false);
+        log('Connected:', device.name || 'Unnamed');
+        setStatus('Connected');
+      } catch (err) {
+        log('Connect error:', err.message || err);
+        setStatus('Idle');
+      }
+    }
+
+    function onDisconnected() {
+      log('Device disconnected');
+      setStatus('Disconnected');
+      service = null;
+      characteristic = null;
+      enable(disconnectBtn, false);
+      enable(getServiceBtn, server ? true : false);
+      enable(getCharBtn, false);
+      enable(readBtn, false);
+      enable(writeBtn, false);
+      enable(notifyBtn, false);
+      enable(stopNotifyBtn, false);
+    }
+
+    async function disconnect() {
+      try {
+        if (device?.gatt?.connected) device.gatt.disconnect();
+        onDisconnected();
+      } catch (err) {
+        log('Disconnect error:', err.message || err);
+      }
+    }
+
+    async function getService() {
+      try {
+        if (!server) { alert('Connect first'); return; }
+        const uuid = serviceUuidEl.value?.trim();
+        if (!uuid) { alert('Enter a service UUID (name or full UUID)'); return; }
+        setStatus('Getting service...');
+        service = await server.getPrimaryService(uuid);
+        enable(getCharBtn, true);
+        log('Service ready:', uuid);
+        setStatus('Service ready');
+      } catch (err) {
+        log('Service error:', err.message || err);
+        setStatus('Connected');
+      }
+    }
+
+    async function getCharacteristic() {
+      try {
+        if (!service) { alert('Get a service first'); return; }
+        const uuid = charUuidEl.value?.trim();
+        if (!uuid) { alert('Enter a characteristic UUID'); return; }
+        setStatus('Getting characteristic...');
+        characteristic = await service.getCharacteristic(uuid);
+        const props = characteristic.properties;
+        enable(readBtn, !!props.read);
+        enable(writeBtn, !!(props.write || props.writeWithoutResponse));
+        enable(notifyBtn, !!props.notify);
+        enable(stopNotifyBtn, false);
+        log('Characteristic ready:', uuid, 'props:', Object.keys(props).filter(k => props[k]));
+        setStatus('Characteristic ready');
+      } catch (err) {
+        log('Characteristic error:', err.message || err);
+        setStatus('Service ready');
+      }
+    }
+
+    async function readCharacteristic() {
+      try {
+        if (!characteristic) { alert('Get a characteristic first'); return; }
+        setStatus('Reading...');
+        const value = await characteristic.readValue();
+        const hex = bytesToHex(value.buffer);
+        valueOut.textContent = `HEX: ${hex}\nLEN: ${value.byteLength}`;
+        log('Read ok:', hex);
+        setStatus('Characteristic ready');
+      } catch (err) {
+        log('Read error:', err.message || err);
+        setStatus('Characteristic ready');
+      }
+    }
+
+    async function writeCharacteristic() {
+      try {
+        if (!characteristic) { alert('Get a characteristic first'); return; }
+        const hex = writeHexEl.value.trim();
+        if (!hex) { alert('Enter hex payload'); return; }
+        const bytes = hexToBytes(hex);
+        setStatus('Writing...');
+        if (characteristic.properties.write) {
+          await characteristic.writeValue(bytes);
+        } else if (characteristic.properties.writeWithoutResponse) {
+          await characteristic.writeValueWithoutResponse(bytes);
+        } else {
+          throw new Error('Characteristic not writable');
+        }
+        log('Write ok:', hex);
+        setStatus('Characteristic ready');
+      } catch (err) {
+        log('Write error:', err.message || err);
+        setStatus('Characteristic ready');
+      }
+    }
+
+    async function subscribeNotifications() {
+      try {
+        if (!characteristic) { alert('Get a characteristic first'); return; }
+        if (!characteristic.properties.notify) { alert('Characteristic does not support notifications'); return; }
+        setStatus('Subscribing...');
+        await characteristic.startNotifications();
+        notifyListener = (ev) => {
+          const v = ev.target.value;
+          const hex = bytesToHex(v.buffer);
+          valueOut.textContent = `NOTIFY HEX: ${hex}\nLEN: ${v.byteLength}`;
+          log('Notification:', hex);
+        };
+        characteristic.addEventListener('characteristicvaluechanged', notifyListener);
+        enable(stopNotifyBtn, true);
+        log('Notifications started');
+        setStatus('Characteristic ready');
+      } catch (err) {
+        log('Notify error:', err.message || err);
+        setStatus('Characteristic ready');
+      }
+    }
+
+    async function stopNotifications() {
+      try {
+        if (!characteristic) return;
+        await characteristic.stopNotifications();
+        if (notifyListener) {
+          characteristic.removeEventListener('characteristicvaluechanged', notifyListener);
+          notifyListener = null;
+        }
+        enable(stopNotifyBtn, false);
+        log('Notifications stopped');
+      } catch (err) {
+        log('Stop notify error:', err.message || err);
+      }
+    }
+
+    // AI integration: expects endpoint to accept POST JSON { prompt, deviceInfo } and return { text, action? }
+    async function askAI() {
+      const endpoint = aiEndpoint.value.trim();
+      const key = aiKey.value.trim();
+      const prompt = aiPrompt.value.trim();
+      if (!endpoint || !prompt) { alert('Enter endpoint and prompt'); return; }
+
+      const deviceInfo = {
+        name: device?.name || null,
+        id: device?.id || null,
+        connected: !!device?.gatt?.connected,
+        serviceUuid: serviceUuidEl.value?.trim() || null,
+        charUuid: charUuidEl.value?.trim() || null,
+        charProps: characteristic ? Object.fromEntries(Object.entries(characteristic.properties).map(([k,v])=>[k, !!v])) : null
+      };
+
+      aiOut.textContent = 'Thinking...';
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(key ? { 'Authorization': key } : {})
+          },
+          body: JSON.stringify({ prompt, deviceInfo })
+        });
+        if (!res.ok) throw new Error(`LLM error ${res.status}`);
+        const data = await res.json();
+        aiOut.textContent = (data.text || '').trim() || '[No text]';
+        // Optional action schema: { type, serviceUuid, charUuid, writeHex, notify }
+        if (data.action) {
+          applyAiBtn.dataset.action = JSON.stringify(data.action);
+          enable(applyAiBtn, true);
+        } else {
+          applyAiBtn.dataset.action = '';
+          enable(applyAiBtn, false);
+        }
+        log('AI ok');
+      } catch (err) {
+        aiOut.textContent = `AI error: ${err.message || err}`;
+        enable(applyAiBtn, false);
+        log('AI error:', err.message || err);
+      }
+    }
+
+    async function applyAI() {
+      const raw = applyAiBtn.dataset.action;
+      if (!raw) return;
+      let act;
+      try { act = JSON.parse(raw); } catch { alert('Invalid AI action'); return; }
+
+      // Action contract:
+      // type: 'read' | 'write' | 'notify' | 'service' | 'characteristic'
+      // serviceUuid?, charUuid?, writeHex?, notify?: boolean
+      if (act.serviceUuid) serviceUuidEl.value = act.serviceUuid;
+      if (act.charUuid) charUuidEl.value = act.charUuid;
+
+      try {
+        switch (act.type) {
+          case 'service':
+            await getService();
+            break;
+          case 'characteristic':
+            await getCharacteristic();
+            break;
+          case 'read':
+            if (act.serviceUuid) await getService();
+            if (act.charUuid) await getCharacteristic();
+            await readCharacteristic();
+            break;
+          case 'write':
+            if (act.serviceUuid) await getService();
+            if (act.charUuid) await getCharacteristic();
+            if (act.writeHex) writeHexEl.value = act.writeHex;
+            await writeCharacteristic();
+            break;
+          case 'notify':
+            if (act.serviceUuid) await getService();
+            if (act.charUuid) await getCharacteristic();
+            if (act.notify) await subscribeNotifications();
+            else await stopNotifications();
+            break;
+          default:
+            alert('Unknown action: ' + act.type);
+        }
+      } catch (err) {
+        log('Apply AI error:', err.message || err);
+      }
+    }
+
+    function initSelect() {
+      deviceSelect.innerHTML = '';
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '-- select a device --';
+      deviceSelect.appendChild(opt);
+    }
+
+    function exportLog() {
+      const blob = new Blob([logEl.textContent], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `bluetooth_log_${new Date().toISOString().replace(/[:.]/g,'-')}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function bindUI() {
+      initSelect();
+      enable(connectBtn, false);
+      enable(disconnectBtn, false);
+      enable(getServiceBtn, false);
+      enable(getCharBtn, false);
+      enable(readBtn, false);
+      enable(writeBtn, false);
+      enable(notifyBtn, false);
+      enable(stopNotifyBtn, false);
+      enable(applyAiBtn, false);
+
+      scanBtn.addEventListener('click', discoverDevice);
+      connectBtn.addEventListener('click', connectSelected);
+      disconnectBtn.addEventListener('click', disconnect);
+
+      getServiceBtn.addEventListener('click', getService);
+      getCharBtn.addEventListener('click', getCharacteristic);
+      readBtn.addEventListener('click', readCharacteristic);
+      writeBtn.addEventListener('click', writeCharacteristic);
+      notifyBtn.addEventListener('click', subscribeNotifications);
+      stopNotifyBtn.addEventListener('click', stopNotifications);
+
+      aiSuggestBtn.addEventListener('click', askAI);
+      applyAiBtn.addEventListener('click', applyAI);
+
+      clearLogBtn.addEventListener('click', () => { logEl.textContent = ''; });
+      exportLogBtn.addEventListener('click', exportLog);
+    }
+
+    // Startup
+    (function start() {
+      bindUI();
+      if (!('bluetooth' in navigator)) {
+        setStatus('Web Bluetooth not supported in this browser');
+        log('Web Bluetooth not supported. Try Chrome or Edge on desktop, under HTTPS.');
+        enable(scanBtn, false);
+      }
+    })();
+  </script>
+</body>
+</html>
